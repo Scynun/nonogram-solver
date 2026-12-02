@@ -19,8 +19,8 @@ const EMPTY = 2;
 // inside the 60 s wall even on a slower machine; a puzzle that exhausts its own
 // cap yields its line-solved partial grid (valid format, scores 0).
 const MAX_LINE_SOLVES_TOTAL = 700000;
-const MAX_PROBE_SOLVES_PER_PUZZLE = 70000;
-const MAX_DFS_SOLVES_PER_PUZZLE = 220000;
+const MAX_PROBE_SOLVES_PER_PUZZLE = 20000;
+const MAX_DFS_SOLVES_PER_PUZZLE = 60000;
 const MAX_NODES_PER_PUZZLE = 200000;
 // Branching: a line is branched on by placements only while it has few of them.
 const PLACEMENT_COUNT_CAP = 129; // counting stops above this
@@ -499,7 +499,7 @@ function dfsFrom(puz, grid, budget, rd, cd) {
 }
 
 /** Solve one puzzle. Returns {grid, solved}. grid always has valid-format cells. */
-function solvePuzzle(puz, budget) {
+function solvePuzzle(puz, budget, bpBudget) {
   const grid = new Int8Array(puz.W * puz.H);
   const startSolves = budget.lineSolves;
   const [rd, cd] = allDirty(puz);
@@ -507,30 +507,47 @@ function solvePuzzle(puz, budget) {
   const fallback = grid.slice();
   if (st === 'solved') return { grid, solved: true };
   if (st === 'stuck') {
-    // Probing phase, capped so the search keeps most of the puzzle budget.
-    const savedMax = budget.maxLineSolves;
-    budget.maxLineSolves = Math.min(
-      budget.globalMaxLineSolves,
-      startSolves + MAX_PROBE_SOLVES_PER_PUZZLE + MAX_DFS_SOLVES_PER_PUZZLE,
-    );
-    const probeCap = budget.lineSolves + MAX_PROBE_SOLVES_PER_PUZZLE;
-    const savedProbeMax = budget.maxLineSolves;
-    budget.maxLineSolves = Math.min(savedMax, probeCap, budget.globalMaxLineSolves);
-    st = probe(puz, grid, budget);
-    budget.maxLineSolves = savedProbeMax;
-    if (st === 'solved') return { grid, solved: true };
-    if (st === 'contradiction') return { grid: fallback, solved: false };
-    // Search phase.
-    const startNodes = budget.nodes;
-    budget.maxLineSolves = Math.min(
-      budget.globalMaxLineSolves,
-      startSolves + MAX_PROBE_SOLVES_PER_PUZZLE + MAX_DFS_SOLVES_PER_PUZZLE,
-    );
-    budget.maxNodes = startNodes + MAX_NODES_PER_PUZZLE;
-    const r = dfsFrom(puz, grid, budget, new Uint8Array(puz.H), new Uint8Array(puz.W));
-    budget.maxLineSolves = savedMax;
-    budget.maxNodes = Number.MAX_SAFE_INTEGER;
-    if (r) return { grid: r, solved: true };
+    const large = puz.W * puz.H > 2500;
+    if (!large) {
+      // Probing phase, capped so the search keeps most of the puzzle budget.
+      const savedMax = budget.maxLineSolves;
+      budget.maxLineSolves = Math.min(
+        budget.globalMaxLineSolves,
+        startSolves + MAX_PROBE_SOLVES_PER_PUZZLE + MAX_DFS_SOLVES_PER_PUZZLE,
+      );
+      const probeCap = budget.lineSolves + MAX_PROBE_SOLVES_PER_PUZZLE;
+      const savedProbeMax = budget.maxLineSolves;
+      budget.maxLineSolves = Math.min(savedMax, probeCap, budget.globalMaxLineSolves);
+      st = probe(puz, grid, budget);
+      budget.maxLineSolves = savedProbeMax;
+      if (st === 'solved') return { grid, solved: true };
+      if (st === 'contradiction') return { grid: fallback, solved: false };
+      // Search phase.
+      const startNodes = budget.nodes;
+      budget.maxLineSolves = Math.min(
+        budget.globalMaxLineSolves,
+        startSolves + MAX_PROBE_SOLVES_PER_PUZZLE + MAX_DFS_SOLVES_PER_PUZZLE,
+      );
+      budget.maxNodes = startNodes + MAX_NODES_PER_PUZZLE;
+      const r = dfsFrom(puz, grid, budget, new Uint8Array(puz.H), new Uint8Array(puz.W));
+      budget.maxLineSolves = savedMax;
+      budget.maxNodes = Number.MAX_SAFE_INTEGER;
+      if (r) return { grid: r, solved: true };
+      // Exact search failed: fall through to the BP pipeline below.
+    }
+    // BP pipeline: belief propagation + decimation + probing/DFS endgame.
+    // Large puzzles go straight here (exact probing/DFS is hopeless on them).
+    if (bpBudget.used < bpBudget.max) {
+      const bpBud = {
+        lineSolves: 0,
+        nodes: 0,
+        maxLineSolves: 500000,
+        globalMaxLineSolves: 500000,
+        maxNodes: Number.MAX_SAFE_INTEGER,
+      };
+      const ok = solveWithBP(puz, grid, bpBud, bpBudget);
+      if (ok) return { grid, solved: true };
+    }
     return { grid: fallback, solved: false };
   }
   return { grid: fallback, solved: false };
@@ -546,6 +563,348 @@ function gridText(puz, grid) {
   return lines.join('\n') + '\n';
 }
 
+// ---- belief propagation + decimation (for large puzzles where line solving
+// alone leaves ~everything unknown and cell-DFS is hopeless) ----
+// BP over the factor graph (row clues + column clues): each line's weighted
+// forward/backward DP gives per-cell posterior log-odds; iterating row/column
+// messages converges to ~97-98% accurate marginals. Decimation fixes the most
+// confident cells in batches, verified by the exact line solver; on
+// contradiction the batch is halved (most confident half retried). The
+// endgame (few unknowns left) is finished by probing + incremental DFS.
+// Fully deterministic: no clock, no randomness; work is counted in BP
+// iterations / rounds / DFS nodes, never wall time.
+const BP_NEG = -1e100;
+const BP_CLAMP = 30;
+const BP_MAXN = 8192;
+const bpFwd = new Float64Array(81 * (MAXL + 1));
+const bpBwd = new Float64Array(81 * (MAXL + 2));
+const bpLamPref = new Float64Array(MAXL + 1);
+const bpLam = new Float64Array(MAXL);
+const bpPost = new Float64Array(MAXL);
+const bpRMsg = new Float64Array(BP_MAXN);
+const bpCMsg = new Float64Array(BP_MAXN);
+const bpBelief = new Float64Array(BP_MAXN);
+
+function bpLse(a, b) {
+  if (a === BP_NEG) return b;
+  if (b === BP_NEG) return a;
+  if (a < b) { const t = a; a = b; b = t; }
+  const d = a - b;
+  if (d > 35) return a;
+  return a + Math.log1p(Math.exp(-d));
+}
+
+/**
+ * Weighted line DP: lam[i] = incoming log-odds for cell i (from the other
+ * factor). Writes the posterior log-odds per cell into out[] (clamped).
+ */
+function bpLinePost(lam, L, clue, out) {
+  const k = clue.length;
+  const W1 = L + 1;
+  const W2 = L + 2;
+  bpLamPref[0] = 0;
+  for (let i = 0; i < L; i++) bpLamPref[i + 1] = bpLamPref[i] + lam[i];
+  for (let i = 0; i <= L; i++) bpFwd[i] = 0;
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    const base = j * W1;
+    const prev = (j - 1) * W1;
+    bpFwd[base] = BP_NEG;
+    for (let i = 1; i <= L; i++) {
+      let v = bpFwd[base + i - 1];
+      const s = i - len;
+      if (s >= 0) {
+        const bw = bpLamPref[i] - bpLamPref[s];
+        let w;
+        if (j === 1) w = bpFwd[s] + bw;
+        else if (s >= 1) w = bpFwd[prev + s - 1] + bw;
+        else w = BP_NEG;
+        v = bpLse(v, w);
+      }
+      bpFwd[base + i] = v;
+    }
+  }
+  for (let i = 0; i <= L; i++) bpBwd[k * W2 + i] = 0;
+  for (let j = k - 1; j >= 0; j--) {
+    const len = clue[j];
+    const base = j * W2;
+    const next = (j + 1) * W2;
+    bpBwd[base + L] = BP_NEG;
+    for (let i = L - 1; i >= 0; i--) {
+      let v = bpBwd[base + i + 1];
+      const e = i + len;
+      if (e <= L) {
+        const bw = bpLamPref[e] - bpLamPref[i];
+        let w;
+        if (j === k - 1) w = bpBwd[k * W2 + e] + bw;
+        else if (e < L) w = bpBwd[next + e + 1] + bw;
+        else w = BP_NEG;
+        v = bpLse(v, w);
+      }
+      bpBwd[base + i] = v;
+    }
+  }
+  for (let c = 0; c < L; c++) {
+    let le = BP_NEG;
+    for (let j = 0; j <= k; j++) le = bpLse(le, bpFwd[j * W1 + c] + bpBwd[j * W2 + c + 1]);
+    let lf = BP_NEG;
+    for (let j = 0; j < k; j++) {
+      const len = clue[j];
+      for (let s = c - len + 1; s <= c; s++) {
+        if (s < 0 || s + len > L) continue;
+        const e = s + len;
+        const bw = bpLamPref[e] - bpLamPref[s];
+        let left;
+        if (j === 0) left = bpFwd[s];
+        else if (s >= 1) left = bpFwd[j * W1 + s - 1];
+        else continue;
+        let right;
+        if (j === k - 1) right = bpBwd[k * W2 + e];
+        else if (e < L) right = bpBwd[(j + 1) * W2 + e + 1];
+        else continue;
+        lf = bpLse(lf, left + bw + right);
+      }
+    }
+    let v = lf - le;
+    if (v > BP_CLAMP) v = BP_CLAMP;
+    else if (v < -BP_CLAMP) v = -BP_CLAMP;
+    out[c] = v;
+  }
+}
+
+/** Run BP for `iters` iterations (warm start: messages persist across calls). */
+function bpRun(puz, grid, iters, damp) {
+  const { W, H, rows, cols } = puz;
+  const N = W * H;
+  for (let it = 0; it < iters; it++) {
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) bpLam[x] = bpCMsg[y * W + x];
+      bpLinePost(bpLam, W, rows[y], bpPost);
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        if (grid[i] !== UNKNOWN) { bpRMsg[i] = grid[i] === FILLED ? BP_CLAMP : -BP_CLAMP; continue; }
+        let nw = bpPost[x] - bpLam[x];
+        if (nw > BP_CLAMP) nw = BP_CLAMP;
+        else if (nw < -BP_CLAMP) nw = -BP_CLAMP;
+        bpRMsg[i] = (1 - damp) * bpRMsg[i] + damp * nw;
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) bpLam[y] = bpRMsg[y * W + x];
+      bpLinePost(bpLam, H, cols[x], bpPost);
+      for (let y = 0; y < H; y++) {
+        const i = y * W + x;
+        if (grid[i] !== UNKNOWN) { bpCMsg[i] = grid[i] === FILLED ? BP_CLAMP : -BP_CLAMP; continue; }
+        let nw = bpPost[y] - bpLam[y];
+        if (nw > BP_CLAMP) nw = BP_CLAMP;
+        else if (nw < -BP_CLAMP) nw = -BP_CLAMP;
+        bpCMsg[i] = (1 - damp) * bpCMsg[i] + damp * nw;
+      }
+    }
+  }
+  for (let i = 0; i < N; i++) bpBelief[i] = bpRMsg[i] + bpCMsg[i];
+}
+
+/**
+ * Probing on `g` (endgame): each unknown cell tried both ways with exact
+ * propagation; contradictions and agreements fix cells. Returns 'solved' |
+ * 'stuck' | 'contradiction'. Mutates g.
+ */
+function bpProbeEndgame(puz, g, budget) {
+  const { W, H } = puz;
+  const N = W * H;
+  for (let pass = 0; pass < 100; pass++) {
+    let moved = false;
+    for (let cell = 0; cell < N; cell++) {
+      if (g[cell] !== UNKNOWN) continue;
+      const y = (cell / W) | 0;
+      const x = cell % W;
+      const gF = g.slice();
+      gF[cell] = FILLED;
+      const rdF = new Uint8Array(H);
+      const cdF = new Uint8Array(W);
+      rdF[y] = 1;
+      cdF[x] = 1;
+      const stF = propagate(puz, gF, budget, rdF, cdF);
+      if (stF === 'solved') { g.set(gF); return 'solved'; }
+      if (stF === 'budget') return 'stuck';
+      const gE = g.slice();
+      gE[cell] = EMPTY;
+      const rdE = new Uint8Array(H);
+      const cdE = new Uint8Array(W);
+      rdE[y] = 1;
+      cdE[x] = 1;
+      const stE = propagate(puz, gE, budget, rdE, cdE);
+      if (stE === 'solved') { g.set(gE); return 'solved'; }
+      if (stE === 'budget') return 'stuck';
+      if (stF === 'contradiction' && stE === 'contradiction') return 'contradiction';
+      if (stF === 'contradiction') { g.set(gE); moved = true; }
+      else if (stE === 'contradiction') { g.set(gF); moved = true; }
+      else {
+        let ch = false;
+        for (let i = 0; i < N; i++) {
+          if (g[i] === UNKNOWN && gF[i] !== UNKNOWN && gF[i] === gE[i]) { g[i] = gF[i]; ch = true; }
+        }
+        if (ch) {
+          moved = true;
+          const st2 = propagate(puz, g, budget, new Uint8Array(H).fill(1), new Uint8Array(W).fill(1));
+          if (st2 === 'solved') return 'solved';
+          if (st2 === 'contradiction') return 'contradiction';
+          if (st2 === 'budget') return 'stuck';
+        }
+      }
+    }
+    if (!moved) return 'stuck';
+  }
+  return 'stuck';
+}
+
+/** Exact DFS finisher (incremental propagation, BP belief ordering). */
+function bpDfsFinish(puz, g, budget, rd, cd, state) {
+  if (++state.nodes > state.maxNodes) return 'budget';
+  const st = propagate(puz, g, budget, rd, cd);
+  if (st === 'contradiction') return 'exhausted';
+  if (st === 'solved') return 'solved';
+  if (st === 'budget') return 'budget';
+  const { W, H } = puz;
+  const N = W * H;
+  let best = -1;
+  let bestAbs = -1;
+  for (let i = 0; i < N; i++) {
+    if (g[i] === UNKNOWN) {
+      const a = Math.abs(bpBelief[i]);
+      if (a > bestAbs) { bestAbs = a; best = i; }
+    }
+  }
+  if (best < 0) return 'exhausted';
+  const v = bpBelief[best] > 0 ? FILLED : EMPTY;
+  const y = (best / W) | 0;
+  const x = best % W;
+  for (const val of [v, v === FILLED ? EMPTY : FILLED]) {
+    const g2 = g.slice();
+    g2[best] = val;
+    const rd2 = new Uint8Array(H);
+    const cd2 = new Uint8Array(W);
+    rd2[y] = 1;
+    cd2[x] = 1;
+    const r = bpDfsFinish(puz, g2, budget, rd2, cd2, state);
+    if (r === 'solved') { g.set(g2); return 'solved'; }
+    if (r === 'budget') return 'budget';
+  }
+  return 'exhausted';
+}
+
+/**
+ * BP + decimation pipeline for one puzzle. `grid` is the exact grid (already
+ * line-solved). Returns true when solved (grid holds the solution).
+ * `bpBudget` counts BP iterations (deterministic work cap, shared across the
+ * set by the caller). Resets BP messages for this puzzle.
+ */
+function solveWithBP(puz, grid, budget, bpBudget) {
+  const { W, H } = puz;
+  const N = W * H;
+  bpRMsg.fill(0, 0, N);
+  bpCMsg.fill(0, 0, N);
+  bpBelief.fill(0, 0, N);
+  const BP0_ITERS = 60;
+  const BP_ROUND_ITERS = 10;
+  const BATCH_MAX = 200;
+  const BATCH_MIN = 10;
+  const ROUNDS_MAX = 30;
+  const ENDGAME_UNK = 300;
+  const STALL_PROBE_UNK = 1500;
+  const STALL_PROBES_MAX = 3;
+  let batch = BATCH_MAX;
+  let stallProbes = 0;
+  bpRun(puz, grid, BP0_ITERS, 0.5);
+  bpBudget.used += BP0_ITERS;
+  const history = [];
+  let rounds = 0;
+  while (countUnknown(grid) > 0 && rounds < ROUNDS_MAX && bpBudget.used < bpBudget.max) {
+    rounds++;
+    bpRun(puz, grid, BP_ROUND_ITERS, 0.5);
+    bpBudget.used += BP_ROUND_ITERS;
+    const cands = [];
+    for (let i = 0; i < N; i++) if (grid[i] === UNKNOWN) cands.push(i);
+    cands.sort((a, b) => Math.abs(bpBelief[b]) - Math.abs(bpBelief[a]) || (a - b));
+    let cur = cands.slice(0, batch);
+    const snap = grid.slice();
+    let rst = 'contradiction';
+    let tries = 0;
+    while (cur.length >= BATCH_MIN && tries < 6) {
+      tries++;
+      grid.set(snap);
+      const rd = new Uint8Array(H);
+      const cd = new Uint8Array(W);
+      for (const i of cur) {
+        grid[i] = bpBelief[i] > 0 ? FILLED : EMPTY;
+        rd[(i / W) | 0] = 1;
+        cd[i % W] = 1;
+      }
+      rst = propagate(puz, grid, budget, rd, cd);
+      if (rst !== 'contradiction') break;
+      cur = cur.slice(0, Math.max(BATCH_MIN, (cur.length / 2) | 0));
+    }
+    if (rst === 'solved') return true;
+    if (rst === 'contradiction') {
+      grid.set(snap);
+      let ok = false;
+      while (history.length > 0) {
+        const h = history.pop();
+        grid.set(h);
+        const st4 = propagate(puz, grid, budget, new Uint8Array(H).fill(1), new Uint8Array(W).fill(1));
+        if (st4 !== 'contradiction') { ok = true; break; }
+      }
+      if (!ok) return false;
+      batch = Math.max(BATCH_MIN, (batch / 2) | 0);
+      // Probing is exact and does not trust beliefs: when decimation stalls,
+      // use it to correct confidently-wrong cells by proof (a value that
+      // contradicts is ruled out). Only when few enough cells are left for a
+      // probe pass to be affordable, and only a few times per puzzle.
+      if (stallProbes < STALL_PROBES_MAX && countUnknown(grid) <= STALL_PROBE_UNK && countUnknown(grid) > 0) {
+        stallProbes++;
+        const gCopy = grid.slice();
+        const pr = bpProbeEndgame(puz, gCopy, budget);
+        if (pr === 'solved') { grid.set(gCopy); return true; }
+        if (pr === 'contradiction') {
+          const h2 = history.pop();
+          if (!h2) return false;
+          grid.set(h2);
+        } else if (countUnknown(gCopy) < countUnknown(grid)) {
+          grid.set(gCopy);
+        }
+      }
+      continue;
+    }
+    history.push(snap);
+    if (batch < BATCH_MAX) batch = Math.min(BATCH_MAX, batch + 20);
+    if (countUnknown(grid) <= ENDGAME_UNK && countUnknown(grid) > 0) {
+      const gCopy = grid.slice();
+      const pr = bpProbeEndgame(puz, gCopy, budget);
+      if (pr === 'solved') { grid.set(gCopy); return true; }
+      if (pr === 'contradiction') {
+        const h = history.pop();
+        if (!h) return false;
+        grid.set(h);
+        batch = Math.max(BATCH_MIN, (batch / 2) | 0);
+        continue;
+      }
+      const state = { nodes: 0, maxNodes: 100000 };
+      const fr = bpDfsFinish(puz, gCopy, budget, new Uint8Array(H), new Uint8Array(W), state);
+      if (fr === 'solved') { grid.set(gCopy); return true; }
+      if (fr === 'exhausted') {
+        const h = history.pop();
+        if (!h) return false;
+        grid.set(h);
+        batch = Math.max(BATCH_MIN, (batch / 2) | 0);
+        continue;
+      }
+      // 'budget': continue decimation
+    }
+  }
+  return countUnknown(grid) === 0 && verifyGrid(puz, grid);
+}
+
 // ---- main ----
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -559,9 +918,18 @@ const budget = {
   maxNodes: Number.MAX_SAFE_INTEGER,
 };
 
+// Shared deterministic BP work budget across the set (iterations, not time).
+const bpBudget = { used: 0, max: 1200 };
+
 for (const id of readdirSync(I).sort()) {
   const puz = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const { grid } = solvePuzzle(puz, budget);
+  // Fresh exact-phase budget per puzzle: the cumulative budget used to leak
+  // across puzzles (a futile DFS in one puzzle starved the next ones).
+  budget.lineSolves = 0;
+  budget.nodes = 0;
+  budget.maxLineSolves = MAX_LINE_SOLVES_TOTAL;
+  budget.maxNodes = Number.MAX_SAFE_INTEGER;
+  const { grid } = solvePuzzle(puz, budget, bpBudget);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(puz, grid));
   // No break on budget exhaustion: every remaining instance still gets its
